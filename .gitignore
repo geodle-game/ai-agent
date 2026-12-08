@@ -1,0 +1,6 @@
+models/nanbeige-reassembled.gguf
+llama-bin/
+llama.tar.gz
+prompt.txt
+response.txt
+llama.err
