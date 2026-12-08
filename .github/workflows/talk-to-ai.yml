@@ -3,30 +3,30 @@ name: Talk to AI
 on:
   workflow_dispatch:
     inputs:
-      mode:
-        description: "Mode: chat | agent | tool"
-        required: false
-        default: "chat"
-      prompt:
-        description: "Prompt for the model"
-        required: false
-        default: "Write a short Python function that returns the nth Fibonacci number."
+      message:
+        description: "Your message to the model"
+        required: true
+        type: string
 
 permissions:
-  contents: read
+  contents: write
+  pages: write
+
+# Serialize runs so two messages can't race on the same commit
+concurrency:
+  group: ai-chat
+  cancel-in-progress: false
 
 jobs:
-  run-agent:
+  ask:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      # ---------------------------------------------------------------
-      # 1. Free up disk space (the default runner is tight for models)
-      # ---------------------------------------------------------------
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
         with:
@@ -34,131 +34,94 @@ jobs:
           android: true
           dotnet: true
           haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
 
-      # ---------------------------------------------------------------
-      # 2. Reassemble the model from chunked parts
-      # ---------------------------------------------------------------
-      - name: Assemble model from chunks
-        run: |
-          python3 scripts/assemble_model.py
-          ls -lh nanbeige-reassembled.gguf
-          test -s nanbeige-reassembled.gguf || { echo "ERROR: assembled model is empty"; exit 1; }
+      # --- Cache assembled model, keyed by manifest hash ---
+      - name: Hash manifest
+        id: manifest
+        run: echo "hash=$(sha256sum models/manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      # ---------------------------------------------------------------
-      # 3. Download a prebuilt llama.cpp binary (CPU, Ubuntu x64)
-      #    Pinned to a specific tag so asset names are predictable.
-      # ---------------------------------------------------------------
-      - name: Download llama.cpp binaries
+      - name: Restore assembled model
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          path: models/nanbeige-reassembled.gguf
+          key: model-${{ steps.manifest.outputs.hash }}
+
+      - name: Assemble model (if not cached)
+        if: steps.model-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          python3 scripts/assemble_model.py
+          ls -lh models/nanbeige-reassembled.gguf
+          test -s models/nanbeige-reassembled.gguf || { echo "ERROR: assembled model is empty"; exit 1; }
 
-          # Pin to a known-good release. Update this tag when you want newer.
-          TAG="b12776"
-          # Try the most common asset-name patterns in order.
-          ASSETS=(
-            "llama-${TAG}-bin-ubuntu-x64.tar.gz"
-            "llama-${TAG}-bin-ubuntu-x64.zip"
-            "llama-${TAG}-bin-ubuntu-x64-cuda.tar.gz"
-          )
+      # --- Cache llama.cpp binary ---
+      - name: Restore llama.cpp binary
+        id: bin-cache
+        uses: actions/cache@v4
+        with:
+          path: llama-bin
+          key: llama-bin-b12776
 
-          URL_BASE="https://github.com/ggml-org/llama.cpp/releases/download/${TAG}"
-          DOWNLOADED=""
-
-          for asset in "${ASSETS[@]}"; do
-            url="${URL_BASE}/${asset}"
-            echo "Trying: $url"
-            if curl -L -f --retry 3 --retry-delay 2 -o "llama-dl" "$url"; then
-              DOWNLOADED="$asset"
-              echo "Downloaded: $asset"
-              break
-            else
-              echo "Not available: $asset"
-            fi
-          done
-
-          if [ -z "$DOWNLOADED" ]; then
-            echo "ERROR: Could not download any llama.cpp asset for tag ${TAG}."
-            echo "Available assets:"
-            curl -s "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/${TAG}" \
-              | grep '"name"' | head -40 || true
-            exit 1
-          fi
-
+      - name: Download llama.cpp (if not cached)
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TAG=b12776
+          URL="https://github.com/ggml-org/llama.cpp/releases/download/${TAG}/llama-${TAG}-bin-ubuntu-x64.tar.gz"
+          curl -L -f --retry 3 -o llama.tar.gz "$URL"
           mkdir -p llama-bin
+          tar -xzf llama.tar.gz -C llama-bin
+          find llama-bin -type f | head -30
 
-          case "$DOWNLOADED" in
-            *.tar.gz)
-              tar -tzf llama-dl > /dev/null 2>&1 || { echo "ERROR: invalid tar.gz"; exit 1; }
-              tar -xzf llama-dl -C llama-bin
-              ;;
-            *.zip)
-              unzip -q llama-dl -d llama-bin
-              ;;
-            *)
-              echo "ERROR: unknown archive type $DOWNLOADED"; exit 1
-              ;;
-          esac
-
-          echo "--- Extracted tree ---"
-          find llama-bin -type f | head -50
-
-      # ---------------------------------------------------------------
-      # 4. Locate and smoke-test the llama-cli binary
-      # ---------------------------------------------------------------
       - name: Locate llama-cli
-        id: locate
         run: |
           set -euo pipefail
           BIN=$(find llama-bin -type f -name "llama-cli" | head -n 1 || true)
           if [ -z "$BIN" ]; then
-            # Some releases ship llama-cli under a different name (e.g. main)
-            BIN=$(find llama-bin -type f \( -name "llama-cli" -o -name "main" -o -name "llama-cli-*" \) | head -n 1 || true)
-          fi
-          if [ -z "$BIN" ]; then
-            echo "ERROR: llama-cli binary not found in extracted tree."
+            echo "ERROR: llama-cli not found. Tree:"
             find llama-bin -type f
             exit 1
           fi
           chmod +x "$BIN"
-          echo "Using binary: $BIN"
-          # Record the absolute path so later steps can use it reliably
           echo "LLAMA_CLI=$(realpath "$BIN")" >> "$GITHUB_ENV"
           "$BIN" --version || true
 
-      # ---------------------------------------------------------------
-      # 5. Run inference / agent
-      # ---------------------------------------------------------------
-      - name: Run inference
+      # --- Build prompt from recent history + new message ---
+      - name: Build prompt
         env:
-          PROMPT: ${{ github.event.inputs.prompt || 'Write a short Python function that returns the nth Fibonacci number.' }}
-          MODE: ${{ github.event.inputs.mode || 'chat' }}
+          MESSAGE: ${{ inputs.message }}
+        run: python3 scripts/build_prompt.py "$MESSAGE" > prompt.txt
+
+      # --- Inference: write response to file ---
+      - name: Run inference
         run: |
           set -euo pipefail
-          echo "Prompt: $PROMPT"
-          echo "Mode:   $MODE"
-
           "$LLAMA_CLI" \
-            -m nanbeige-reassembled.gguf \
-            -p "$PROMPT" \
-            -n 256 \
-            --temp 0.7 \
-            --top-p 0.9 \
-            --repeat-penalty 1.1 \
-            -c 2048 \
-            --no-display-prompt
+            -m models/nanbeige-reassembled.gguf \
+            -f prompt.txt \
+            -n 512 \
+            --temp 0.7 --top-p 0.9 --repeat-penalty 1.1 \
+            -c 4096 \
+            --no-display-prompt \
+            > response.txt 2> llama.err || { cat llama.err; exit 1; }
+          echo "--- response ---"
+          cat response.txt
 
-      # ---------------------------------------------------------------
-      # 6. (Optional) Upload the response as an artifact
-      # ---------------------------------------------------------------
-      - name: Upload output
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: llama-output-${{ github.run_id }}
-          path: |
-            nanbeige-reassembled.gguf
-          retention-days: 3
-          if-no-files-found: warn
+      # --- Append both turns to conversation and push ---
+      - name: Append turn and publish
+        env:
+          MESSAGE: ${{ inputs.message }}
+        run: |
+          set -euo pipefail
+          python3 scripts/append_turn.py "$MESSAGE" response.txt
+          git config user.name  "pullbot-ai"
+          git config user.email "pullbot-ai@users.noreply.github.com"
+          git add docs/data/conversation.json
+          if git diff --cached --quiet; then
+            echo "No change to commit"
+            exit 0
+          fi
+          git commit -m "AI turn: $(date -u +%FT%TZ)"
+          git pull --rebase origin main
+          git push
