@@ -74,17 +74,22 @@ jobs:
           tar -xzf llama.tar.gz -C llama-bin
           find llama-bin -type f | head -30
 
-      - name: Locate llama-cli
+      # --- Prefer llama-completion (clean stdout); fall back to llama-cli ---
+      - name: Locate llama binary
         run: |
           set -euo pipefail
-          BIN=$(find llama-bin -type f -name "llama-cli" | head -n 1 || true)
+          BIN=$(find llama-bin -type f -name "llama-completion" | head -n 1 || true)
           if [ -z "$BIN" ]; then
-            echo "ERROR: llama-cli not found. Tree:"
+            echo "llama-completion not found, falling back to llama-cli"
+            BIN=$(find llama-bin -type f -name "llama-cli" | head -n 1 || true)
+          fi
+          if [ -z "$BIN" ]; then
+            echo "ERROR: no llama binary found. Tree:"
             find llama-bin -type f
             exit 1
           fi
           chmod +x "$BIN"
-          echo "LLAMA_CLI=$(realpath "$BIN")" >> "$GITHUB_ENV"
+          echo "LLAMA_BIN=$(realpath "$BIN")" >> "$GITHUB_ENV"
           "$BIN" --version || true
 
       # --- Build prompt from recent history + new message ---
@@ -97,13 +102,18 @@ jobs:
       - name: Run inference
         run: |
           set -euo pipefail
-          "$LLAMA_CLI" \
+          EXTRA=()
+          case "$(basename "$LLAMA_BIN")" in
+            llama-cli) EXTRA+=(-no-cnv) ;;   # force single-shot if we fell back
+          esac
+          "$LLAMA_BIN" \
             -m models/nanbeige-reassembled.gguf \
             -f prompt.txt \
             -n 512 \
             --temp 0.7 --top-p 0.9 --repeat-penalty 1.1 \
             -c 4096 \
             --no-display-prompt \
+            "${EXTRA[@]}" \
             > response.txt 2> llama.err || { cat llama.err; exit 1; }
           echo "--- response ---"
           cat response.txt
