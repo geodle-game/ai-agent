@@ -3,28 +3,20 @@ name: Talk to AI
 on:
   workflow_dispatch:
     inputs:
-      prompt:
-        description: "Your message to the AI"
-        required: false
-        type: string
       mode:
-        description: "chat = Nanbeige brain, tool = Needle hands"
+        description: "Mode: chat | agent | tool"
         required: false
         default: "chat"
-        type: choice
-        options:
-          - chat
-          - tool
-  push:
-    branches: [main]
-    paths-ignore:
-      - 'output/**'
+      prompt:
+        description: "Prompt for the model"
+        required: false
+        default: "Write a short Python function that returns the nth Fibonacci number."
 
 permissions:
   contents: read
 
 jobs:
-  talk:
+  run-agent:
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -32,229 +24,141 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      # ---------------------------------------------------------------
+      # 1. Free up disk space (the default runner is tight for models)
+      # ---------------------------------------------------------------
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
         with:
-          python-version: '3.11'
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
 
-      - name: Resolve prompt
-        id: resolve
-        run: |
-          PROMPT="${{ github.event.inputs.prompt }}"
-          if [ -z "$PROMPT" ] && [ -f prompt.txt ]; then
-            PROMPT=$(cat prompt.txt)
-          fi
-          if [ -z "$PROMPT" ]; then
-            PROMPT="Say hello and explain what this repository does."
-          fi
-          {
-            echo "PROMPT<<EOF"
-            echo "$PROMPT"
-            echo "EOF"
-          } >> "$GITHUB_ENV"
-          echo "Resolved prompt: $PROMPT"
-
-      # ============================================================
-      # CHAT MODE — Nanbeige brain
-      # ============================================================
-      - name: Reassemble Nanbeige GGUF chunks
-        if: github.event.inputs.mode != 'tool'
+      # ---------------------------------------------------------------
+      # 2. Reassemble the model from chunked parts
+      # ---------------------------------------------------------------
+      - name: Assemble model from chunks
         run: |
           python3 scripts/assemble_model.py
-          ls -lh models/
+          ls -lh nanbeige-reassembled.gguf
+          test -s nanbeige-reassembled.gguf || { echo "ERROR: assembled model is empty"; exit 1; }
 
-      - name: Download llama.cpp binaries (CPU, Ubuntu x64)
-        if: github.event.inputs.mode != 'tool'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # ---------------------------------------------------------------
+      # 3. Download a prebuilt llama.cpp binary (CPU, Ubuntu x64)
+      #    Pinned to a specific tag so asset names are predictable.
+      # ---------------------------------------------------------------
+      - name: Download llama.cpp binaries
         run: |
-          if ! command -v jq &> /dev/null; then
-            sudo apt-get update && sudo apt-get install -y jq
-          fi
+          set -euo pipefail
 
-          # Authenticated API call: raises rate limit from 60 to 5,000 req/hour.
-          API_RESPONSE=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30")
+          # Pin to a known-good release. Update this tag when you want newer.
+          TAG="b12776"
+          # Try the most common asset-name patterns in order.
+          ASSETS=(
+            "llama-${TAG}-bin-ubuntu-x64.tar.gz"
+            "llama-${TAG}-bin-ubuntu-x64.zip"
+            "llama-${TAG}-bin-ubuntu-x64-cuda.tar.gz"
+          )
 
-          # Guard: if the response is not an array, it's an error object.
-          IS_ARRAY=$(echo "$API_RESPONSE" | jq -r 'if type == "array" then "yes" else "no" end')
-          if [ "$IS_ARRAY" != "yes" ]; then
-            echo "ERROR: GitHub API did not return an array. Response was:"
-            echo "$API_RESPONSE" | head -c 1000
-            echo ""
-            echo "This is usually a rate limit or auth issue. Falling back to a known-good tag."
-            # Fallback: use a specific build tag that is known to exist.
-            # You can update this tag later if it gets deleted.
-            FALLBACK_TAG="b12776"
-            ASSET_URL="https://github.com/ggml-org/llama.cpp/releases/download/${FALLBACK_TAG}/llama-${FALLBACK_TAG}-bin-ubuntu-x64.tar.gz"
-            echo "Downloading fallback asset: $ASSET_URL"
-            curl -L -o llama.tar.gz "$ASSET_URL"
-          else
-            # Extract the first Ubuntu x64 CPU tarball from the array.
-            ASSET_URL=$(echo "$API_RESPONSE" \
-              | jq -r '
-                  .[]
-                  | select(.assets | any(.name | test("bin-ubuntu-x64\\.tar\\.gz$")))
-                  | .assets[]
-                  | select(.name | test("bin-ubuntu-x64\\.tar\\.gz$"))
-                  | .browser_download_url
-                ' | head -n 1)
+          URL_BASE="https://github.com/ggml-org/llama.cpp/releases/download/${TAG}"
+          DOWNLOADED=""
 
-            if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
-              echo "ERROR: Could not find any release with bin-ubuntu-x64.tar.gz in the last 30 releases."
-              echo "Available assets in the newest release:"
-              echo "$API_RESPONSE" | jq -r '.[0].assets[].name' 2>/dev/null || true
-              exit 1
+          for asset in "${ASSETS[@]}"; do
+            url="${URL_BASE}/${asset}"
+            echo "Trying: $url"
+            if curl -L -f --retry 3 --retry-delay 2 -o "llama-dl" "$url"; then
+              DOWNLOADED="$asset"
+              echo "Downloaded: $asset"
+              break
+            else
+              echo "Not available: $asset"
             fi
+          done
 
-            echo "Downloading: $ASSET_URL"
-            curl -L -o llama.tar.gz "$ASSET_URL"
-          fi
-
-          # Verify the download is a valid tar.gz
-          if ! tar -tzf llama.tar.gz > /dev/null 2>&1; then
-            echo "ERROR: Downloaded file is not a valid tar.gz. Contents:"
-            file llama.tar.gz
-            head -c 200 llama.tar.gz
+          if [ -z "$DOWNLOADED" ]; then
+            echo "ERROR: Could not download any llama.cpp asset for tag ${TAG}."
+            echo "Available assets:"
+            curl -s "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/${TAG}" \
+              | grep '"name"' | head -40 || true
             exit 1
           fi
 
-          mkdir -p llama && tar -xzf llama.tar.gz -C llama
-          echo "--- Extracted binaries: ---"
-          find llama -type f -name "llama-cli" -executable
+          mkdir -p llama-bin
 
-      - name: Run inference with llama-cli
-        if: github.event.inputs.mode != 'tool'
+          case "$DOWNLOADED" in
+            *.tar.gz)
+              tar -tzf llama-dl > /dev/null 2>&1 || { echo "ERROR: invalid tar.gz"; exit 1; }
+              tar -xzf llama-dl -C llama-bin
+              ;;
+            *.zip)
+              unzip -q llama-dl -d llama-bin
+              ;;
+            *)
+              echo "ERROR: unknown archive type $DOWNLOADED"; exit 1
+              ;;
+          esac
+
+          echo "--- Extracted tree ---"
+          find llama-bin -type f | head -50
+
+      # ---------------------------------------------------------------
+      # 4. Locate and smoke-test the llama-cli binary
+      # ---------------------------------------------------------------
+      - name: Locate llama-cli
+        id: locate
         run: |
-          LLAMA_CLI=$(find llama -type f -name "llama-cli" | head -n 1)
-          if [ -z "$LLAMA_CLI" ]; then
-            echo "ERROR: llama-cli not found after extraction."
+          set -euo pipefail
+          BIN=$(find llama-bin -type f -name "llama-cli" | head -n 1 || true)
+          if [ -z "$BIN" ]; then
+            # Some releases ship llama-cli under a different name (e.g. main)
+            BIN=$(find llama-bin -type f \( -name "llama-cli" -o -name "main" -o -name "llama-cli-*" \) | head -n 1 || true)
+          fi
+          if [ -z "$BIN" ]; then
+            echo "ERROR: llama-cli binary not found in extracted tree."
+            find llama-bin -type f
             exit 1
           fi
-          chmod +x "$LLAMA_CLI"
-          mkdir -p output
+          chmod +x "$BIN"
+          echo "Using binary: $BIN"
+          # Record the absolute path so later steps can use it reliably
+          echo "LLAMA_CLI=$(realpath "$BIN")" >> "$GITHUB_ENV"
+          "$BIN" --version || true
 
-          # Conversation mode (chat template applied) + /exit via stdin.
-          # No -no-cnv: it disables the chat template and newer builds reject it.
-          printf '/exit\n' | "$LLAMA_CLI" \
-            -m models/nanbeige-reassembled.gguf \
-            -p "$PROMPT" \
-            -n -1 \
-            -c 8192 \
-            --threads 4 \
-            --temp 0.7 \
-            --no-display-prompt \
-            --no-warmup \
-            > output/model_output.txt 2> output/llama_stderr.log
-
-          echo "=== STDOUT size: $(stat -c%s output/model_output.txt) bytes ==="
-          echo "=== STDERR size: $(stat -c%s output/llama_stderr.log) bytes ==="
-          echo ""
-          echo "=== STDOUT preview ==="
-          head -c 2000 output/model_output.txt || true
-          echo ""
-          echo "=== STDERR tail ==="
-          tail -c 1000 output/llama_stderr.log || true
-          echo ""
-
-          # Fallback: some builds write generated tokens to stderr.
-          if [ ! -s output/model_output.txt ] || [ "$(stat -c%s output/model_output.txt)" -lt 10 ]; then
-            echo "WARN: stdout empty — copying stderr as fallback"
-            cp output/llama_stderr.log output/model_output.txt
-          fi
-
-          # Strip REPL noise: ANSI codes, timing line, bare ">" prompt, "Exiting..."
-          sed -E \
-            -e 's/\x1b\[[0-9;]*[a-zA-Z]//g' \
-            -e '/^\[ Prompt: .*t\/s.*\]$/d' \
-            -e '/^Exiting\.\.\.$/d' \
-            -e '/^> *$/d' \
-            output/model_output.txt > output/clean_output.txt || cp output/model_output.txt output/clean_output.txt
-
-          # Hard fail if we still have nothing.
-          CLEAN_SIZE=$(stat -c%s output/clean_output.txt)
-          echo "=== CLEAN size: ${CLEAN_SIZE} bytes ==="
-          if [ "$CLEAN_SIZE" -lt 5 ]; then
-            echo "ERROR: Model produced no usable output. See llama_stderr.log above."
-            exit 1
-          fi
-
-          echo "=== CLEAN OUTPUT ==="
-          cat output/clean_output.txt
-
-      - name: Write response markdown
-        if: github.event.inputs.mode != 'tool'
-        run: |
-          {
-            echo "# Prompt"
-            echo ""
-            echo "$PROMPT"
-            echo ""
-            echo "---"
-            echo ""
-            echo "# Response"
-            echo ""
-            echo '```'
-            cat output/clean_output.txt
-            echo '```'
-            echo ""
-            echo "---"
-            echo ""
-            echo "_Generated by Nanbeige 3B (Q2_K) in GitHub Actions on $(date -u +'%Y-%m-%d %H:%M UTC')_"
-          } > output/response.md
-
-      - name: Publish to step summary (chat)
-        if: github.event.inputs.mode != 'tool'
-        run: cat output/response.md >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload chat artifacts
-        if: always() && github.event.inputs.mode != 'tool'
-        uses: actions/upload-artifact@v4
-        with:
-          name: chat-output
-          path: |
-            output/response.md
-            output/model_output.txt
-            output/clean_output.txt
-            output/llama_stderr.log
-          if-no-files-found: warn
-          retention-days: 7
-
-      # ============================================================
-      # TOOL MODE — Needle hands
-      # ============================================================
-      - name: Install Needle
-        if: github.event.inputs.mode == 'tool'
-        run: |
-          python -m pip install --upgrade pip
-          pip install cactus-needle requests
-
-      - name: Run tool mode (Needle agent)
-        if: github.event.inputs.mode == 'tool'
+      # ---------------------------------------------------------------
+      # 5. Run inference / agent
+      # ---------------------------------------------------------------
+      - name: Run inference
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          AGENT_QUERY: ${{ env.PROMPT }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PROMPT: ${{ github.event.inputs.prompt || 'Write a short Python function that returns the nth Fibonacci number.' }}
+          MODE: ${{ github.event.inputs.mode || 'chat' }}
         run: |
-          mkdir -p output
-          python run_agent.py
-          if [ -f output/agent_result.json ]; then
-            {
-              echo "# Tool Mode Result"
-              echo ""
-              echo "**Query:** $AGENT_QUERY"
-              echo ""
-              echo '```json'
-              cat output/agent_result.json
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          set -euo pipefail
+          echo "Prompt: $PROMPT"
+          echo "Mode:   $MODE"
 
-      - name: Upload tool artifacts
-        if: always() && github.event.inputs.mode == 'tool'
+          "$LLAMA_CLI" \
+            -m nanbeige-reassembled.gguf \
+            -p "$PROMPT" \
+            -n 256 \
+            --temp 0.7 \
+            --top-p 0.9 \
+            --repeat-penalty 1.1 \
+            -c 2048 \
+            --no-display-prompt
+
+      # ---------------------------------------------------------------
+      # 6. (Optional) Upload the response as an artifact
+      # ---------------------------------------------------------------
+      - name: Upload output
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: tool-output
-          path: output/agent_result.json
+          name: llama-output-${{ github.run_id }}
+          path: |
+            nanbeige-reassembled.gguf
+          retention-days: 3
           if-no-files-found: warn
-          retention-days: 7
