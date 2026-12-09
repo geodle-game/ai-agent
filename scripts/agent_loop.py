@@ -10,53 +10,28 @@ MAX_ITERS = 4
 MAX_NUDGES = 2
 LLAMA_BIN = os.environ["LLAMA_BIN"]
 
-# --- Tool schema passed to Needle ---
 TOOL_SCHEMA = [
-    {
-        "name": "write_file",
-        "description": "Write text to a file in the workspace.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "content": {"type": "string"},
-            },
-            "required": ["path", "content"],
-        },
-    },
-    {
-        "name": "read_file",
-        "description": "Read a file back from the workspace.",
-        "parameters": {
-            "type": "object",
-            "properties": {"path": {"type": "string"}},
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "list_files",
-        "description": "List files in a workspace directory.",
-        "parameters": {
-            "type": "object",
-            "properties": {"path": {"type": "string", "default": "."}},
-        },
-    },
-    {
-        "name": "run_shell",
-        "description": "Run a shell command in the workspace (60s timeout).",
-        "parameters": {
-            "type": "object",
-            "properties": {"cmd": {"type": "string"}},
-            "required": ["cmd"],
-        },
-    },
+    {"name": "write_file", "description": "Write text to a file in the workspace.",
+     "parameters": {"type": "object", "properties": {
+         "path": {"type": "string"}, "content": {"type": "string"}},
+         "required": ["path", "content"]}},
+    {"name": "read_file", "description": "Read a file back from the workspace.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+         "required": ["path"]}},
+    {"name": "list_files", "description": "List files in a workspace directory.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string", "default": "."}}}},
+    {"name": "run_shell", "description": "Run a shell command in the workspace (60s timeout).",
+     "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}},
+         "required": ["cmd"]}},
 ]
 
-TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
-TOOLS_TAG_RE = re.compile(r"<tools>\s*(\{.*?\})\s*</tools>", re.S)
+TOOL_TAG_RE = re.compile(
+    r"<(?:tool|tools|tool_call|function_call)>\s*(\{.*?\})\s*</(?:tool|tools|tool_call|function_call)>",
+    re.S,
+)
 THINK_RE = re.compile(r"<think>(.*?)</think>", re.S)
 THINK_ORPHAN_RE = re.compile(r"^(.*?)</think>", re.S)
-BARE_JSON_RE = re.compile(r"\{[^{}]*\"(?:name|tool)\"[^{}]*\}", re.S)
+TRUNCATION_RE = re.compile(r"(^|\n)\s*\.\.\.\s*($|\n)")
 
 INTENT_HINTS = (
     "tool to use", "content to write", "write_file", "read_file",
@@ -65,11 +40,11 @@ INTENT_HINTS = (
 )
 
 FORMAT_NUDGE = (
-    "You did not emit a parsable tool call. If you need a tool, respond with "
-    "EXACTLY this JSON block and nothing else (no prose before or after):\n"
-    '<tools>{"name": "TOOL_NAME", "arguments": {"arg": "value"}}</tools>\n'
+    "You did not emit a parsable tool call, or your file content was truncated. "
+    "If you need a tool, respond with EXACTLY this JSON block and nothing else:\n"
+    '<tool>{"name": "TOOL_NAME", "args": {"arg": "value"}}</tool>\n'
     'For write_file, the arguments are {"path": "...", "content": "..."}.\n'
-    "Write the FULL content. Never use '...' or placeholders.\n"
+    "Write the COMPLETE content. Never use '...' or placeholders.\n"
     "If you do NOT need a tool, reply with your final answer and no tool syntax."
 )
 
@@ -78,7 +53,7 @@ def run_llama(prompt: str) -> str:
     pathlib.Path("prompt.txt").write_text(prompt)
     cmd = [
         LLAMA_BIN, "-m", MODEL, "-f", "prompt.txt",
-        "-n", "1024", "--temp", "0.4", "--top-p", "0.9",
+        "-n", "2048", "--temp", "0.4", "--top-p", "0.9",
         "--repeat-penalty", "1.05", "-c", "8192", "--no-display-prompt",
     ]
     if os.path.basename(LLAMA_BIN) == "llama-cli":
@@ -102,22 +77,39 @@ def _normalize_call(obj: dict):
     return {"name": name, "args": args}
 
 
+def _extract_json_objects(text: str):
+    """Yield every balanced { ... } substring in text."""
+    i = 0
+    while i < len(text):
+        if text[i] == "{":
+            depth = 0
+            for j in range(i, len(text)):
+                if text[j] == "{":
+                    depth += 1
+                elif text[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        yield text[i:j+1]
+                        i = j
+                        break
+        i += 1
+
+
 def parse_calls(text: str):
     calls = []
-    for regex in (TOOL_CALL_RE, TOOLS_TAG_RE):
-        for m in regex.finditer(text):
-            try:
-                obj = json.loads(m.group(1))
-            except Exception:
-                continue
-            c = _normalize_call(obj)
-            if c:
-                calls.append(c)
+    for m in TOOL_TAG_RE.finditer(text):
+        try:
+            obj = json.loads(m.group(1))
+        except Exception:
+            continue
+        c = _normalize_call(obj)
+        if c:
+            calls.append(c)
     if calls:
         return calls
-    for m in BARE_JSON_RE.finditer(text):
+    for blob in _extract_json_objects(text):
         try:
-            obj = json.loads(m.group(0))
+            obj = json.loads(blob)
         except Exception:
             continue
         c = _normalize_call(obj)
@@ -126,14 +118,20 @@ def parse_calls(text: str):
     return calls
 
 
+def _call_truncated(call: dict) -> bool:
+    if call["name"] != "write_file":
+        return False
+    content = call["args"].get("content", "") or ""
+    return bool(TRUNCATION_RE.search(content)) or content.rstrip().endswith("...")
+
+
 def _looks_like_intent(text: str) -> bool:
     low = text.lower()
     return any(h in low for h in INTENT_HINTS)
 
 
 def strip_calls(text: str) -> str:
-    text = TOOL_CALL_RE.sub("", text)
-    text = TOOLS_TAG_RE.sub("", text)
+    text = TOOL_TAG_RE.sub("", text)
     return text.strip()
 
 
@@ -162,7 +160,6 @@ def main():
         out = run_llama(conversation)
         calls = parse_calls(out)
 
-        # --- If no tool call parsed, try Needle before nudging ---
         if not calls and _looks_like_intent(out):
             print(f"[iter {i}] No tool call parsed but intent detected; trying Needle")
             formatted = format_tool_call(out, TOOL_SCHEMA)
@@ -170,7 +167,18 @@ def main():
                 print(f"[iter {i}] Needle recovered tool call: {formatted['name']}")
                 calls = [formatted]
             else:
-                print(f"[iter {i}] Needle could not format a call; falling back to nudge")
+                print(f"[iter {i}] Needle could not format a call")
+
+        if calls and any(_call_truncated(c) for c in calls) and nudges < MAX_NUDGES:
+            nudges += 1
+            print(f"[iter {i}] Detected truncated write_file content; nudging ({nudges}/{MAX_NUDGES})")
+            _, visible = split_think(out)
+            conversation += (
+                "\n\nAssistant: " + visible +
+                "\n\nUser: " + FORMAT_NUDGE +
+                "\n\nAssistant:"
+            )
+            continue
 
         if not calls:
             if nudges < MAX_NUDGES and _looks_like_intent(out):
@@ -209,8 +217,7 @@ def main():
         final_raw = out if 'out' in locals() else ""
 
     thinking, final = split_think(final_raw)
-    final = strip_calls(final)
-    final = BARE_JSON_RE.sub("", final).strip()
+    final = strip_calls(final).strip()
 
     pathlib.Path("response.txt").write_text(final)
     pathlib.Path("thinking.txt").write_text(thinking)
