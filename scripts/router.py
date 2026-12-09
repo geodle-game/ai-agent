@@ -12,7 +12,8 @@ CODE_KEYWORDS = [
 ]
 
 REGISTRY_REPO = "geodle-game/model-registry"
-REGISTRY_TAG  = "v1.0"   # must match the release tag you dispatched
+REGISTRY_TAG  = "v1.0"
+RELEASE_BASE  = f"https://github.com/{REGISTRY_REPO}/releases/download/{REGISTRY_TAG}"
 
 
 def choose_model(message: str) -> str:
@@ -22,15 +23,15 @@ def choose_model(message: str) -> str:
     return "granite-4.1-3b"
 
 
-def _gh_download(pattern: str):
+def _download(asset: str) -> pathlib.Path:
+    url = f"{RELEASE_BASE}/{asset}"
+    out = MODEL_DIR / asset
     subprocess.run(
-        ["gh", "release", "download", REGISTRY_TAG,
-         "--repo", REGISTRY_REPO,
-         "--pattern", pattern,
-         "--dir", str(MODEL_DIR),
-         "--clobber"],
+        ["curl", "-L", "-f", "--retry", "3", "--retry-delay", "2",
+         "-o", str(out), url],
         check=True,
     )
+    return out
 
 
 def _reassemble(parts: list, out_name: str) -> pathlib.Path:
@@ -44,25 +45,23 @@ def _reassemble(parts: list, out_name: str) -> pathlib.Path:
 
 
 def download_qwen() -> pathlib.Path:
-    # 1500M parts from a ~4.4 GB Q4_K_M file -> 3 chunks
     parts = [
         "qwen2.5-coder-7b-instruct-Q4_K_M-part01.gguf",
         "qwen2.5-coder-7b-instruct-Q4_K_M-part02.gguf",
         "qwen2.5-coder-7b-instruct-Q4_K_M-part03.gguf",
     ]
     for p in parts:
-        _gh_download(p)
+        _download(p)
     return _reassemble(parts, "qwen.gguf")
 
 
 def download_granite() -> pathlib.Path:
-    # 1150M parts from the ~2.3 GB UD-Q4_K_XL file -> 2 chunks
     parts = [
         "granite-4.1-3b-UD-Q4_K_XL-part01.gguf",
         "granite-4.1-3b-UD-Q4_K_XL-part02.gguf",
     ]
     for p in parts:
-        _gh_download(p)
+        _download(p)
     return _reassemble(parts, "granite.gguf")
 
 
@@ -71,10 +70,7 @@ def main():
     choice = choose_model(msg)
     print(f"Router chose: {choice}")
 
-    if choice == "qwen2.5-coder-7b":
-        path = download_qwen()
-    else:
-        path = download_granite()
+    path = download_qwen() if choice == "qwen2.5-coder-7b" else download_granite()
 
     print(f"Model assembled at: {path}")
     with open(os.environ["GITHUB_ENV"], "a") as f:
