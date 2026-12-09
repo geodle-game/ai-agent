@@ -4,13 +4,18 @@ import json, os, re, subprocess, sys, pathlib
 from build_prompt import build
 from tools import TOOLS
 
-MODEL = "models/nanbeige-reassembled.gguf"
+MODEL = os.environ.get("MODEL_PATH", "models/runtime/granite.gguf")
 MAX_ITERS = 3
 LLAMA_BIN = os.environ["LLAMA_BIN"]
 
-TOOL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+# Granite / Hermes style
+TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+# Qwen2.5-Coder style
+TOOLS_TAG_RE = re.compile(r"<tools>\s*(\{.*?\})\s*</tools>", re.S)
+# Thinking
 THINK_RE = re.compile(r"<think>(.*?)</think>", re.S)
 THINK_ORPHAN_RE = re.compile(r"^(.*?)</think>", re.S)
+# Fallback bare JSON
 BARE_JSON_RE = re.compile(r"\{[^{}]*\"(?:name|tool)\"[^{}]*\}", re.S)
 
 
@@ -23,6 +28,8 @@ def run_llama(prompt: str) -> str:
     ]
     if os.path.basename(LLAMA_BIN) == "llama-cli":
         cmd.append("-no-cnv")
+    if "granite" in MODEL:
+        cmd.append("--jinja")
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
     if r.returncode != 0:
         sys.stderr.write(r.stderr)
@@ -31,31 +38,28 @@ def run_llama(prompt: str) -> str:
 
 
 def _normalize_call(obj: dict):
-    """Accept both {name, args:{...}} and {name, path, content, ...} shapes."""
     name = obj.get("name") or obj.get("tool")
     if not name:
         return None
     args = obj.get("args") or obj.get("arguments") or obj.get("parameters")
     if not isinstance(args, dict):
-        # Flat shape: everything except name/tool becomes an arg
         args = {k: v for k, v in obj.items() if k not in ("name", "tool")}
     return {"name": name, "args": args}
 
 
 def parse_calls(text: str):
     calls = []
-    # Prefer explicit <tool_call> blocks
-    for m in TOOL_RE.finditer(text):
-        try:
-            obj = json.loads(m.group(1))
-        except Exception:
-            continue
-        c = _normalize_call(obj)
-        if c:
-            calls.append(c)
+    for regex in (TOOL_CALL_RE, TOOLS_TAG_RE):
+        for m in regex.finditer(text):
+            try:
+                obj = json.loads(m.group(1))
+            except Exception:
+                continue
+            c = _normalize_call(obj)
+            if c:
+                calls.append(c)
     if calls:
         return calls
-    # Fallback: bare JSON objects mentioning a known tool
     for m in BARE_JSON_RE.finditer(text):
         try:
             obj = json.loads(m.group(0))
@@ -68,7 +72,8 @@ def parse_calls(text: str):
 
 
 def strip_calls(text: str) -> str:
-    text = TOOL_RE.sub("", text)
+    text = TOOL_CALL_RE.sub("", text)
+    text = TOOLS_TAG_RE.sub("", text)
     return text.strip()
 
 
@@ -76,7 +81,6 @@ def split_think(text: str):
     m = THINK_RE.search(text)
     if m:
         return m.group(1).strip(), THINK_RE.sub("", text).strip()
-    # Orphan close tag (opening got eaten by prompt echo)
     m = THINK_ORPHAN_RE.search(text)
     if m:
         return m.group(1).strip(), text[m.end():].strip()
@@ -85,6 +89,10 @@ def split_think(text: str):
 
 def main():
     msg = sys.argv[1]
+    if not pathlib.Path(MODEL).exists():
+        raise SystemExit(f"ERROR: MODEL_PATH does not exist: {MODEL}")
+    print(f"Using model: {MODEL}")
+
     conversation = build(msg)
     trace = []
     final_raw = ""
@@ -120,7 +128,6 @@ def main():
         final_raw = out if 'out' in locals() else ""
 
     thinking, final = split_think(final_raw)
-    # Also strip any tool JSON that made it into the final answer
     final = strip_calls(final)
     final = BARE_JSON_RE.sub("", final).strip()
 
