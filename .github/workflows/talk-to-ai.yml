@@ -12,7 +12,6 @@ permissions:
   contents: write
   pages: write
 
-# Serialize runs so two messages can't race on the same commit
 concurrency:
   group: ai-chat
   cancel-in-progress: false
@@ -20,7 +19,7 @@ concurrency:
 jobs:
   ask:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,7 +34,6 @@ jobs:
           dotnet: true
           haskell: true
 
-      # --- Cache assembled model, keyed by manifest hash ---
       - name: Hash manifest
         id: manifest
         run: echo "hash=$(sha256sum models/manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -53,9 +51,8 @@ jobs:
           set -euo pipefail
           python3 scripts/assemble_model.py
           ls -lh models/nanbeige-reassembled.gguf
-          test -s models/nanbeige-reassembled.gguf || { echo "ERROR: assembled model is empty"; exit 1; }
+          test -s models/nanbeige-reassembled.gguf
 
-      # --- Cache llama.cpp binary ---
       - name: Restore llama.cpp binary
         id: bin-cache
         uses: actions/cache@v4
@@ -74,7 +71,6 @@ jobs:
           tar -xzf llama.tar.gz -C llama-bin
           find llama-bin -type f | head -30
 
-      # --- Prefer llama-completion (clean stdout); fall back to llama-cli ---
       - name: Locate llama binary
         run: |
           set -euo pipefail
@@ -83,54 +79,49 @@ jobs:
             echo "llama-completion not found, falling back to llama-cli"
             BIN=$(find llama-bin -type f -name "llama-cli" | head -n 1 || true)
           fi
-          if [ -z "$BIN" ]; then
-            echo "ERROR: no llama binary found. Tree:"
-            find llama-bin -type f
-            exit 1
-          fi
+          [ -n "$BIN" ] || { echo "ERROR: no llama binary"; find llama-bin -type f; exit 1; }
           chmod +x "$BIN"
           echo "LLAMA_BIN=$(realpath "$BIN")" >> "$GITHUB_ENV"
           "$BIN" --version || true
 
-      # --- Build prompt from recent history + new message ---
-      - name: Build prompt
+      - name: Ensure workspace dirs exist
+        run: mkdir -p workspace docs/workspace docs/data context
+
+      - name: Run agent (tool loop)
         env:
           MESSAGE: ${{ inputs.message }}
-        run: python3 scripts/build_prompt.py "$MESSAGE" > prompt.txt
+          ALLOW_SHELL: "true"
+        run: python3 scripts/agent_loop.py "$MESSAGE"
 
-      # --- Inference: write response to file ---
-      - name: Run inference
+      - name: Mirror workspace to Pages
         run: |
           set -euo pipefail
-          EXTRA=()
-          case "$(basename "$LLAMA_BIN")" in
-            llama-cli) EXTRA+=(-no-cnv) ;;   # force single-shot if we fell back
-          esac
-          "$LLAMA_BIN" \
-            -m models/nanbeige-reassembled.gguf \
-            -f prompt.txt \
-            -n 512 \
-            --temp 0.7 --top-p 0.9 --repeat-penalty 1.1 \
-            -c 4096 \
-            --no-display-prompt \
-            "${EXTRA[@]}" \
-            > response.txt 2> llama.err || { cat llama.err; exit 1; }
-          echo "--- response ---"
-          cat response.txt
+          mkdir -p docs/workspace
+          if command -v rsync >/dev/null; then
+            rsync -a --delete workspace/ docs/workspace/
+          else
+            rm -rf docs/workspace && mkdir -p docs/workspace && cp -r workspace/. docs/workspace/
+          fi
+          python3 - <<'PY'
+          import json, pathlib
+          root = pathlib.Path("docs/workspace")
+          files = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.name != "_manifest.json")
+          (root / "_manifest.json").write_text(json.dumps(files, indent=2))
+          PY
 
-      # --- Append both turns to conversation and push ---
-      - name: Append turn and publish
+      - name: Append turn (and rotate context if full)
         env:
           MESSAGE: ${{ inputs.message }}
+        run: python3 scripts/append_turn.py "$MESSAGE" response.txt thinking.txt tool_trace.json
+
+      - name: Commit and push
         run: |
           set -euo pipefail
-          python3 scripts/append_turn.py "$MESSAGE" response.txt
           git config user.name  "pullbot-ai"
           git config user.email "pullbot-ai@users.noreply.github.com"
-          git add docs/data/conversation.json
+          git add -A docs/data docs/workspace workspace
           if git diff --cached --quiet; then
-            echo "No change to commit"
-            exit 0
+            echo "No change to commit"; exit 0
           fi
           git commit -m "AI turn: $(date -u +%FT%TZ)"
           git pull --rebase origin main
