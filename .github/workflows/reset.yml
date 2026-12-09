@@ -1,0 +1,42 @@
+name: Reset AI
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type RESET to confirm wiping conversation + workspace'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  reset:
+    runs-on: ubuntu-latest
+    if: ${{ inputs.confirm == 'RESET' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Wipe state
+        run: |
+          set -euo pipefail
+          rm -rf docs/data
+          rm -rf workspace
+          rm -rf docs/workspace
+          mkdir -p docs/data workspace docs/workspace
+          echo "[]" > docs/data/conversation.json
+          echo "[]" > docs/data/index.json
+          echo '{"files":[]}' > docs/workspace/_manifest.json
+
+      - name: Commit reset
+        run: |
+          set -euo pipefail
+          git config user.name  "pullbot-ai"
+          git config user.email "pullbot-ai@users.noreply.github.com"
+          git add -A docs/data workspace docs/workspace
+          git commit -m "Reset: $(date -u +%FT%TZ)" || echo "nothing to commit"
+          git pull --rebase origin main
+          git push
