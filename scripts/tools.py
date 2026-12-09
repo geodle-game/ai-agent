@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 import pathlib, subprocess, os
 
@@ -18,6 +19,14 @@ def write_file(path: str, content: str = "") -> str:
     t.parent.mkdir(parents=True, exist_ok=True)
     t.write_text(content)
     return f"ok: wrote {len(content)} bytes to {path}"
+
+
+def append_file(path: str, content: str = "") -> str:
+    t = _safe(path)
+    t.parent.mkdir(parents=True, exist_ok=True)
+    with open(t, "a") as f:
+        f.write(content)
+    return f"ok: appended {len(content)} bytes to {path}"
 
 
 def read_file(path: str) -> str:
@@ -45,6 +54,7 @@ def run_shell(cmd: str) -> str:
 
 TOOLS = {
     "write_file": write_file,
+    "append_file": append_file,
     "read_file": read_file,
     "list_files": list_files,
     "run_shell": run_shell,
