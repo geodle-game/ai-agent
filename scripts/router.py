@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, subprocess, sys, pathlib
+import json, os, subprocess, sys, pathlib, urllib.request
 
 MODEL_DIR = pathlib.Path("models/runtime")
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
@@ -14,6 +14,7 @@ CODE_KEYWORDS = [
 REGISTRY_REPO = "geodle-game/model-registry"
 REGISTRY_TAG  = "v1.0"
 RELEASE_BASE  = f"https://github.com/{REGISTRY_REPO}/releases/download/{REGISTRY_TAG}"
+API_URL       = f"https://api.github.com/repos/{REGISTRY_REPO}/releases/tags/{REGISTRY_TAG}"
 
 
 def choose_model(message: str) -> str:
@@ -23,14 +24,31 @@ def choose_model(message: str) -> str:
     return "granite-4.1-3b"
 
 
+def _list_assets() -> list:
+    try:
+        req = urllib.request.Request(API_URL, headers={"User-Agent": "router"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.load(r)
+        return [a["name"] for a in data.get("assets", [])]
+    except Exception as e:
+        return [f"<could not list assets: {e}>"]
+
+
 def _download(asset: str) -> pathlib.Path:
     url = f"{RELEASE_BASE}/{asset}"
     out = MODEL_DIR / asset
-    subprocess.run(
+    print(f"GET {url}")
+    r = subprocess.run(
         ["curl", "-L", "-f", "--retry", "3", "--retry-delay", "2",
          "-o", str(out), url],
-        check=True,
+        capture_output=True, text=True,
     )
+    if r.returncode != 0:
+        print(f"ERROR downloading {asset}")
+        print("Assets available in release:")
+        for name in _list_assets():
+            print(f"  - {name}")
+        sys.exit(1)
     return out
 
 
