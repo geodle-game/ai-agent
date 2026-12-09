@@ -3,4 +3,7 @@ llama-bin/
 llama.tar.gz
 prompt.txt
 response.txt
+thinking.txt
+tool_trace.json
 llama.err
+__pycache__/
