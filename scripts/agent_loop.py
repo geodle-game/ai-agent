@@ -6,12 +6,15 @@ from tools import TOOLS
 from needle_formatter import format_tool_call
 
 MODEL = os.environ.get("MODEL_PATH", "models/runtime/granite.gguf")
-MAX_ITERS = 4
-MAX_NUDGES = 2
+MAX_ITERS = 6
 LLAMA_BIN = os.environ["LLAMA_BIN"]
 
 TOOL_SCHEMA = [
-    {"name": "write_file", "description": "Write text to a file in the workspace.",
+    {"name": "write_file", "description": "Write text to a file in the workspace (creates or overwrites).",
+     "parameters": {"type": "object", "properties": {
+         "path": {"type": "string"}, "content": {"type": "string"}},
+         "required": ["path", "content"]}},
+    {"name": "append_file", "description": "Append text to an existing file in the workspace.",
      "parameters": {"type": "object", "properties": {
          "path": {"type": "string"}, "content": {"type": "string"}},
          "required": ["path", "content"]}},
@@ -40,21 +43,30 @@ INTENT_HINTS = (
 )
 
 FORMAT_NUDGE = (
-    "You did not emit a parsable tool call, or your file content was truncated. "
-    "If you need a tool, respond with EXACTLY this JSON block and nothing else:\n"
+    "You did not emit a parsable tool call. If you need a tool, respond with "
+    "EXACTLY this JSON block and nothing else:\n"
     '<tool>{"name": "TOOL_NAME", "args": {"arg": "value"}}</tool>\n'
     'For write_file, the arguments are {"path": "...", "content": "..."}.\n'
     "Write the COMPLETE content. Never use '...' or placeholders.\n"
     "If you do NOT need a tool, reply with your final answer and no tool syntax."
 )
 
+BATCH_HINT = (
+    " | If the task required more content, continue with append_file. "
+    "If complete, reply with your final answer."
+)
+
 
 def run_llama(prompt: str) -> str:
     pathlib.Path("prompt.txt").write_text(prompt)
+    low = prompt.lower()
+    n = 2048 if ("all countries" in low or "every country" in low
+                 or "all " in low and "list" in low) else 1024
     cmd = [
         LLAMA_BIN, "-m", MODEL, "-f", "prompt.txt",
-        "-n", "2048", "--temp", "0.4", "--top-p", "0.9",
+        "-n", str(n), "--temp", "0.4", "--top-p", "0.9",
         "--repeat-penalty", "1.05", "-c", "8192", "--no-display-prompt",
+        "-t", str(os.cpu_count() or 4),
     ]
     if os.path.basename(LLAMA_BIN) == "llama-cli":
         cmd.append("-no-cnv")
@@ -78,7 +90,6 @@ def _normalize_call(obj: dict):
 
 
 def _extract_json_objects(text: str):
-    """Yield every balanced { ... } substring in text."""
     i = 0
     while i < len(text):
         if text[i] == "{":
@@ -119,7 +130,7 @@ def parse_calls(text: str):
 
 
 def _call_truncated(call: dict) -> bool:
-    if call["name"] != "write_file":
+    if call["name"] not in ("write_file", "append_file"):
         return False
     content = call["args"].get("content", "") or ""
     return bool(TRUNCATION_RE.search(content)) or content.rstrip().endswith("...")
@@ -131,8 +142,7 @@ def _looks_like_intent(text: str) -> bool:
 
 
 def strip_calls(text: str) -> str:
-    text = TOOL_TAG_RE.sub("", text)
-    return text.strip()
+    return TOOL_TAG_RE.sub("", text).strip()
 
 
 def split_think(text: str):
@@ -154,7 +164,7 @@ def main():
     conversation = build(msg)
     trace = []
     final_raw = ""
-    nudges = 0
+    rejection_count = 0
 
     for i in range(MAX_ITERS):
         out = run_llama(conversation)
@@ -169,28 +179,32 @@ def main():
             else:
                 print(f"[iter {i}] Needle could not format a call")
 
-        if calls and any(_call_truncated(c) for c in calls) and nudges < MAX_NUDGES:
-            nudges += 1
-            print(f"[iter {i}] Detected truncated write_file content; nudging ({nudges}/{MAX_NUDGES})")
-            _, visible = split_think(out)
-            conversation += (
-                "\n\nAssistant: " + visible +
-                "\n\nUser: " + FORMAT_NUDGE +
-                "\n\nAssistant:"
-            )
-            continue
-
-        if not calls:
-            if nudges < MAX_NUDGES and _looks_like_intent(out):
-                nudges += 1
-                print(f"[iter {i}] Nudging ({nudges}/{MAX_NUDGES})")
+        # Hard-reject truncated content: never persist a stub file.
+        if calls:
+            truncated = [c for c in calls if _call_truncated(c)]
+            if truncated:
+                rejection_count += 1
+                results = []
+                for c in truncated:
+                    res = (
+                        "error: content was truncated (contains '...' or ends with '...'). "
+                        "Nothing was written. Rewrite with the COMPLETE content. "
+                        "If the list is long, use write_file for the first ~40 rows, "
+                        "then append_file for each subsequent batch. "
+                        "Never use '...' or 'etc.' — write every line."
+                    )
+                    trace.append({"iter": i, "call": c, "result": res, "rejected": True})
+                    results.append(res)
+                    print(f"[iter {i}] Rejected truncated {c['name']}({c['args'].get('path')})")
                 _, visible = split_think(out)
                 conversation += (
                     "\n\nAssistant: " + visible +
-                    "\n\nUser: " + FORMAT_NUDGE +
+                    "\n\n" + "\n\n".join(f"<tool_result>{r}</tool_result>" for r in results) +
                     "\n\nAssistant:"
                 )
                 continue
+
+        if not calls:
             final_raw = out
             break
 
@@ -203,6 +217,8 @@ def main():
             else:
                 try:
                     res = fn(**c["args"])
+                    if c["name"] in ("write_file", "append_file"):
+                        res += BATCH_HINT
                 except Exception as e:
                     res = f"error: {e}"
             results.append(res)
@@ -222,6 +238,9 @@ def main():
     pathlib.Path("response.txt").write_text(final)
     pathlib.Path("thinking.txt").write_text(thinking)
     pathlib.Path("tool_trace.json").write_text(json.dumps(trace, indent=2))
+
+    print(f"Done. Rejections: {rejection_count}, tool calls executed: "
+          f"{sum(1 for t in trace if not t.get('rejected'))}")
 
 
 if __name__ == "__main__":
