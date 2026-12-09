@@ -34,24 +34,8 @@ jobs:
           dotnet: true
           haskell: true
 
-      - name: Hash manifest
-        id: manifest
-        run: echo "hash=$(sha256sum models/manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore assembled model
-        id: model-cache
-        uses: actions/cache@v4
-        with:
-          path: models/nanbeige-reassembled.gguf
-          key: model-${{ steps.manifest.outputs.hash }}
-
-      - name: Assemble model (if not cached)
-        if: steps.model-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          python3 scripts/assemble_model.py
-          ls -lh models/nanbeige-reassembled.gguf
-          test -s models/nanbeige-reassembled.gguf
+      - name: Ensure workspace dirs exist
+        run: mkdir -p workspace docs/workspace docs/data context models/runtime
 
       - name: Restore llama.cpp binary
         id: bin-cache
@@ -76,7 +60,6 @@ jobs:
           set -euo pipefail
           BIN=$(find llama-bin -type f -name "llama-completion" | head -n 1 || true)
           if [ -z "$BIN" ]; then
-            echo "llama-completion not found, falling back to llama-cli"
             BIN=$(find llama-bin -type f -name "llama-cli" | head -n 1 || true)
           fi
           [ -n "$BIN" ] || { echo "ERROR: no llama binary"; find llama-bin -type f; exit 1; }
@@ -84,8 +67,10 @@ jobs:
           echo "LLAMA_BIN=$(realpath "$BIN")" >> "$GITHUB_ENV"
           "$BIN" --version || true
 
-      - name: Ensure workspace dirs exist
-        run: mkdir -p workspace docs/workspace docs/data context
+      - name: Route and download model
+        env:
+          MESSAGE: ${{ inputs.message }}
+        run: python3 scripts/router.py "$MESSAGE"
 
       - name: Run agent (tool loop)
         env:
