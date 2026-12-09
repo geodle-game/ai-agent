@@ -3,28 +3,83 @@ import json, os, re, subprocess, sys, pathlib
 
 from build_prompt import build
 from tools import TOOLS
+from needle_formatter import format_tool_call
 
 MODEL = os.environ.get("MODEL_PATH", "models/runtime/granite.gguf")
-MAX_ITERS = 3
+MAX_ITERS = 4
+MAX_NUDGES = 2
 LLAMA_BIN = os.environ["LLAMA_BIN"]
 
-# Granite / Hermes style
+# --- Tool schema passed to Needle ---
+TOOL_SCHEMA = [
+    {
+        "name": "write_file",
+        "description": "Write text to a file in the workspace.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["path", "content"],
+        },
+    },
+    {
+        "name": "read_file",
+        "description": "Read a file back from the workspace.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "list_files",
+        "description": "List files in a workspace directory.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "default": "."}},
+        },
+    },
+    {
+        "name": "run_shell",
+        "description": "Run a shell command in the workspace (60s timeout).",
+        "parameters": {
+            "type": "object",
+            "properties": {"cmd": {"type": "string"}},
+            "required": ["cmd"],
+        },
+    },
+]
+
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
-# Qwen2.5-Coder style
 TOOLS_TAG_RE = re.compile(r"<tools>\s*(\{.*?\})\s*</tools>", re.S)
-# Thinking
 THINK_RE = re.compile(r"<think>(.*?)</think>", re.S)
 THINK_ORPHAN_RE = re.compile(r"^(.*?)</think>", re.S)
-# Fallback bare JSON
 BARE_JSON_RE = re.compile(r"\{[^{}]*\"(?:name|tool)\"[^{}]*\}", re.S)
+
+INTENT_HINTS = (
+    "tool to use", "content to write", "write_file", "read_file",
+    "run_shell", "list_files", "i'll use", "i will use", "let me use",
+    "calling the tool", "using the tool",
+)
+
+FORMAT_NUDGE = (
+    "You did not emit a parsable tool call. If you need a tool, respond with "
+    "EXACTLY this JSON block and nothing else (no prose before or after):\n"
+    '<tools>{"name": "TOOL_NAME", "arguments": {"arg": "value"}}</tools>\n'
+    'For write_file, the arguments are {"path": "...", "content": "..."}.\n'
+    "Write the FULL content. Never use '...' or placeholders.\n"
+    "If you do NOT need a tool, reply with your final answer and no tool syntax."
+)
 
 
 def run_llama(prompt: str) -> str:
     pathlib.Path("prompt.txt").write_text(prompt)
     cmd = [
         LLAMA_BIN, "-m", MODEL, "-f", "prompt.txt",
-        "-n", "512", "--temp", "0.7", "--top-p", "0.9",
-        "--repeat-penalty", "1.1", "-c", "4096", "--no-display-prompt",
+        "-n", "1024", "--temp", "0.4", "--top-p", "0.9",
+        "--repeat-penalty", "1.05", "-c", "8192", "--no-display-prompt",
     ]
     if os.path.basename(LLAMA_BIN) == "llama-cli":
         cmd.append("-no-cnv")
@@ -71,6 +126,11 @@ def parse_calls(text: str):
     return calls
 
 
+def _looks_like_intent(text: str) -> bool:
+    low = text.lower()
+    return any(h in low for h in INTENT_HINTS)
+
+
 def strip_calls(text: str) -> str:
     text = TOOL_CALL_RE.sub("", text)
     text = TOOLS_TAG_RE.sub("", text)
@@ -96,12 +156,33 @@ def main():
     conversation = build(msg)
     trace = []
     final_raw = ""
+    nudges = 0
 
     for i in range(MAX_ITERS):
         out = run_llama(conversation)
         calls = parse_calls(out)
 
+        # --- If no tool call parsed, try Needle before nudging ---
+        if not calls and _looks_like_intent(out):
+            print(f"[iter {i}] No tool call parsed but intent detected; trying Needle")
+            formatted = format_tool_call(out, TOOL_SCHEMA)
+            if formatted and formatted.get("name") in TOOLS:
+                print(f"[iter {i}] Needle recovered tool call: {formatted['name']}")
+                calls = [formatted]
+            else:
+                print(f"[iter {i}] Needle could not format a call; falling back to nudge")
+
         if not calls:
+            if nudges < MAX_NUDGES and _looks_like_intent(out):
+                nudges += 1
+                print(f"[iter {i}] Nudging ({nudges}/{MAX_NUDGES})")
+                _, visible = split_think(out)
+                conversation += (
+                    "\n\nAssistant: " + visible +
+                    "\n\nUser: " + FORMAT_NUDGE +
+                    "\n\nAssistant:"
+                )
+                continue
             final_raw = out
             break
 
