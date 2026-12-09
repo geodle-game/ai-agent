@@ -67,6 +67,14 @@ jobs:
           echo "LLAMA_BIN=$(realpath "$BIN")" >> "$GITHUB_ENV"
           "$BIN" --version || true
 
+      - name: Install Needle tool-call formatter
+        run: |
+          pip install cactus-needle
+          # Point the formatter at the .cact binary already in the repo
+          echo "NEEDLE_MODEL=${{ github.workspace }}/models/needle2.cact" >> "$GITHUB_ENV"
+          # Quick sanity check that the CLI is on PATH
+          needle --version || echo "needle --version failed (non-fatal)"
+
       - name: Route and download model
         env:
           MESSAGE: ${{ inputs.message }}
